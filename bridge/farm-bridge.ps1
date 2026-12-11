@@ -17,7 +17,7 @@ if (-not $mutex.WaitOne(0)) {
 }
 
 $StateDir = Join-Path $env:LOCALAPPDATA 'MewMewFarm'
-$LogPath = Join-Path $StateDir 'bridge.log'
+$BridgeLogFile = Join-Path $StateDir 'bridge.log'
 $StatePath = Join-Path $StateDir 'state.json'
 
 function Write-BridgeLog {
@@ -25,10 +25,10 @@ function Write-BridgeLog {
   try {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-    Add-Content -Path $LogPath -Value $line -Encoding UTF8
-    $info = Get-Item $LogPath -ErrorAction SilentlyContinue
+    Add-Content -Path $BridgeLogFile -Value $line -Encoding UTF8
+    $info = Get-Item $BridgeLogFile -ErrorAction SilentlyContinue
     if ($info -and $info.Length -gt 1MB) {
-      Move-Item -Force -Path $LogPath -Destination ($LogPath + '.1')
+      Move-Item -Force -Path $BridgeLogFile -Destination ($BridgeLogFile + '.1')
     }
   } catch { }
 }
