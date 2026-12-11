@@ -39,6 +39,7 @@ function Get-EpochMs {
 
 function New-State {
   [pscustomobject]@{
+    logPath     = ''
     offset      = [long]0
     partial     = ''
     placed      = [long]0
@@ -101,17 +102,31 @@ $reWalk      = '(?i)\[MewMew Build\] WALK \u00b7 \u0111ang \u0111i \u00b7 [\u011
 $reHome      = 'Saved home 1 at Layer (\d+)/(\d+)'
 $reHard      = 'layer (\d+) still has (\d+) hard cells'
 
+function Get-LineTime {
+  param([string]$Line)
+  # Log lines start with "[HH:MM:SS]"; use it so scanned history keeps its age.
+  if ($Line -match '^\[(\d{2}):(\d{2}):(\d{2})\]') {
+    $now = Get-Date
+    $time = $now.Date.AddHours([int]$Matches[1]).AddMinutes([int]$Matches[2]).AddSeconds([int]$Matches[3])
+    if ($time -gt $now.AddMinutes(2)) { $time = $time.AddDays(-1) }
+    return [long]([DateTimeOffset]::new($time).ToUnixTimeMilliseconds())
+  }
+  return [long](Get-EpochMs)
+}
+
 function Process-Line {
   param($State, [string]$Line, [datetime]$Now)
 
+  $lineTs = Get-LineTime -Line $Line
+
   if ($Line -match $reAutoOn) {
     $State.status = 'building'
-    if ($null -eq $State.startedAt) { $State.startedAt = [long](Get-EpochMs) }
+    if ($null -eq $State.startedAt) { $State.startedAt = $lineTs }
   }
   if ($Line -match $reAutoOff) {
     $State.status = 'idle'
     $State.lastEvent = 'Auto Build stopped'
-    $State.eventAt = [long](Get-EpochMs)
+    $State.eventAt = $lineTs
   }
   if ($Line -match $reLayer) {
     $State.layer = [int]$Matches[1]
@@ -129,20 +144,20 @@ function Process-Line {
     $State.placed = [long]$State.placed + 1
     $State.status = 'building'
     $State.lastEvent = "Placing $($Matches[1])"
-    $State.eventAt = [long](Get-EpochMs)
+    $State.eventAt = $lineTs
     $State.hardCells = $null
   } elseif ($Line -match $reWalk) {
     $State.status = 'building'
     $State.lastEvent = "Walking to place $($Matches[1])"
-    $State.eventAt = [long](Get-EpochMs)
+    $State.eventAt = $lineTs
   } elseif ($Line -match $reLock) {
     $State.status = 'building'
     $State.lastEvent = 'Locking crafter'
-    $State.eventAt = [long](Get-EpochMs)
+    $State.eventAt = $lineTs
   } elseif ($Line -match $reBreak) {
     $State.status = 'building'
     $State.lastEvent = 'Breaking a block'
-    $State.eventAt = [long](Get-EpochMs)
+    $State.eventAt = $lineTs
   }
 
   if ($Line -match $reCover) {
@@ -159,6 +174,7 @@ function Process-Line {
 function Read-NewLines {
   param($State, [string]$Path)
 
+  if ([string]::IsNullOrWhiteSpace($Path)) { return @() }
   if (-not (Test-Path $Path)) { return @() }
 
   $stream = $null
@@ -194,6 +210,7 @@ function Read-NewLines {
 
 function Initialize-FromTail {
   param($State, [string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return }
   if (-not (Test-Path $Path)) { return }
   try {
     $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -256,7 +273,63 @@ function Send-Progress {
     Authorization = 'Bearer ' + [string]$Config.token
     'User-Agent'  = 'MewMewFarmBridge/1.0'
   }
-  Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $Json -TimeoutSec 15 | Out-Null
+  Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $Json -TimeoutSec 30 | Out-Null
+}
+
+function Get-LogActivity {
+  # Newest "[MewMew Build]" / "[MewMew Printer]" line in the tail of a log.
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+  if (-not (Test-Path $Path)) { return $null }
+  $stream = $null
+  try {
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $length = $stream.Length
+    $start = [long][Math]::Max(0, $length - 256KB)
+    $stream.Position = $start
+    $count = [int]($length - $start)
+    if ($count -le 0) { return $null }
+    $buffer = New-Object byte[] $count
+    $read = $stream.Read($buffer, 0, $count)
+    $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+    $lines = $text -split "`n"
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+      $line = ([string]$lines[$i]).TrimStart()
+      if ($line -match '\[MewMew (Build|Printer)\]') {
+        return [pscustomobject]@{ Path = $Path; At = (Get-LineTime -Line $line) }
+      }
+    }
+  } catch {
+  } finally {
+    if ($stream) { $stream.Dispose() }
+  }
+  return $null
+}
+
+function Find-BestLog {
+  # The cluster whose log shows the most recent build/printer activity.
+  $root = Join-Path $env:APPDATA 'Polyfrost\OneClient\clusters'
+  $now = Get-EpochMs
+  $best = $null
+  foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
+    $candidate = Join-Path $dir.FullName 'logs\latest.log'
+    $activity = Get-LogActivity -Path $candidate
+    if (-not $activity) { continue }
+    if ($now - $activity.At -gt 12 * 60 * 60 * 1000) { continue }
+    if (-not $best -or $activity.At -gt $best.At) {
+      $best = [pscustomobject]@{ Path = $activity.Path; At = $activity.At }
+    }
+  }
+  return $best
+}
+
+function Resolve-StartupLog {
+  param($Config)
+  $raw = [string]$Config.log
+  if ($raw -and $raw -ne 'auto') { return $raw }
+  $best = Find-BestLog
+  if ($best) { return $best.Path }
+  return ''
 }
 
 # ---------------------------------------------------------------- main
@@ -283,25 +356,47 @@ if (-not $config.token -or ([string]$config.token).Length -lt 16) {
   exit 2
 }
 
-$logPath = if ($config.log) { [string]$config.log } else {
-  Join-Path $env:APPDATA 'Polyfrost\OneClient\clusters\1.21.11 Fabric\logs\latest.log'
-}
+$logPath = Resolve-StartupLog -Config $config
 $pollSeconds = if ($config.pollSeconds) { [int]$config.pollSeconds } else { 5 }
 if ($pollSeconds -lt 2) { $pollSeconds = 2 }
 
 $state = Load-State
 $fresh = -not (Test-Path $StatePath)
-if ($fresh) { Initialize-FromTail -State $state -Path $logPath }
+if ($fresh -or ([string]$state.logPath -ne [string]$logPath)) {
+  $state.offset = [long]0
+  $state.partial = ''
+  $state.logPath = [string]$logPath
+  Initialize-FromTail -State $state -Path $logPath
+}
 
 $lastSent = [datetime]::MinValue
 $lastJson = ''
 $lastSavedJson = ''
 $lastErrorLog = [datetime]::MinValue
+$nextProbe = [datetime]::MinValue
 
 Write-BridgeLog "bridge started; log=$logPath; url=$($config.url)"
 
 while ($true) {
   $now = Get-Date
+
+  if ([string]$config.log -eq 'auto' -and $now -ge $nextProbe) {
+    $nextProbe = $now.AddSeconds(60)
+    $best = Find-BestLog
+    if ($best -and $best.Path -ne $logPath) {
+      $current = Get-LogActivity -Path $logPath
+      $currentAt = if ($current) { [long]$current.At } else { [long]0 }
+      if ($best.At -gt $currentAt + 30000) {
+        $logPath = $best.Path
+        $state.offset = [long]0
+        $state.partial = ''
+        $state.logPath = $logPath
+        Initialize-FromTail -State $state -Path $logPath
+        Write-BridgeLog "switched log to $logPath (newer build activity)"
+      }
+    }
+  }
+
   $lines = Read-NewLines -State $state -Path $logPath
   if ($lines.Count -gt 0) {
     foreach ($line in $lines) {
@@ -310,8 +405,18 @@ while ($true) {
   }
 
   $state.gameRunning = Test-GameRunning
-  if (-not $state.gameRunning) { $state.status = 'offline' }
-  elseif ($state.status -eq 'offline') { $state.status = 'building' }
+  $nowMs = Get-EpochMs
+  if (-not $state.gameRunning) {
+    $state.status = 'offline'
+  } elseif ($state.status -eq 'offline') {
+    $state.status = 'idle'
+    $state.lastEvent = 'Game is back, waiting for build activity'
+    $state.eventAt = $nowMs
+  } elseif ($state.status -eq 'building' -and ($null -eq $state.eventAt -or ($nowMs - [long]$state.eventAt) -gt 180000)) {
+    $state.status = 'idle'
+    $state.lastEvent = 'No build activity for 3 minutes'
+    $state.eventAt = $nowMs
+  }
 
   $stateJson = $state | ConvertTo-Json -Compress -Depth 4
   if ($stateJson -ne $lastSavedJson) {

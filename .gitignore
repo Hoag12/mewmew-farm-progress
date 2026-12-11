@@ -6,3 +6,6 @@ bridge/state.json
 .render-token
 .cf-token
 *.local.json
+.wrangler/
+**/.wrangler/
+.dev.vars

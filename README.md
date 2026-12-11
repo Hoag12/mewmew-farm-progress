@@ -1,96 +1,117 @@
 # MewMew Farm Progress
 
-A tiny, read-only progress board for the MewMew observer farm.
+A small, blocky, **read-only** dashboard for the MewMew observer farm, plus a
+bridge that reads the Minecraft log and reports progress.
 
-- **Render** hosts a dependency-free Node service: a blocky dashboard plus two JSON endpoints.
-- **Cloudflare Workers** pings the Render service every 10 minutes so the free instance stays awake.
-- **Local bridge** tails `logs/latest.log` and POSTs progress. It never writes to the game folder, sends chat, or touches the bot.
+Live: `https://<worker-name>.<account>.workers.dev` (Basic auth; the exact URL is not published).
+
+Nothing here ever writes to the game, sends input, or controls the bot. The
+bridge only tails `logs/latest.log` with `FileShare.ReadWrite`.
+
+## How it runs
 
 ```
-Minecraft log ──(read-only tail)──> bridge/farm-bridge.ps1 ──POST──> Render
-                                                                    │
-                                            browser <──GET── dashboard
-                                                                    ▲
-                                          Cloudflare cron ──GET── /healthz
+Minecraft log  ->  farm-bridge.ps1  ->  POST /api/progress  ->  Cloudflare Worker  ->  D1
+                                                                       |
+                                                          GET /  +  GET /api/progress
+                                                                       |
+                                                                    browser
 ```
+
+* **Cloudflare Worker** (`worker/`) serves the page and the API. Workers never
+  spin down, so the dashboard is always up (unlike a free Render web service).
+* **D1** (`mewmew-farm`) stores one row: the latest sanitized progress snapshot.
+* **Bridge** (`bridge/farm-bridge.ps1`) runs on the PC that runs the game.
 
 ## Endpoints
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| GET | `/` | Basic (if `DASH_PASS` is set) | Dashboard |
-| GET | `/api/progress` | Basic (if `DASH_PASS` is set) | Progress JSON |
-| POST | `/api/progress` | `Authorization: Bearer $INGEST_TOKEN` | Bridge ingest |
-| GET | `/healthz` | none | Render health check / keepalive target |
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /` | Basic (`DASH_USER` / `DASH_PASS`) | the dashboard |
+| `GET /api/progress` | Basic | latest progress JSON |
+| `POST /api/progress` | `Authorization: Bearer <INGEST_TOKEN>` | bridge ingest |
+| `GET /healthz` | none | uptime probe |
 
-## Render
+Payloads are sanitized server-side: statuses are whitelisted, counts clamped,
+`lastEvent` is stripped of control characters and capped at 160 chars. No
+coordinates or account names are accepted or exposed.
 
-The blueprint is `render.yaml`.
+## Deploy (Cloudflare)
 
-1. Push this folder to a GitHub repository.
-2. In Render: **New → Blueprint**, pick the repo, and set:
-   - `INGEST_TOKEN`: a long random string (the bridge uses the same value).
-   - `DASH_PASS`: the dashboard password (`DASH_USER` defaults to `farm`).
-3. Or deploy with the Render API:
+One time:
 
-```bash
-curl -X POST https://api.render.com/v1/services \
-  -H "Authorization: Bearer $RENDER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d @render-service.json
+```powershell
+cd worker
+npx wrangler login                                   # or use an API token
+npx wrangler d1 create mewmew-farm                    # copy database_id into wrangler.toml
+npx wrangler d1 execute mewmew-farm --remote --file=schema.sql
+npx wrangler secret put INGEST_TOKEN                  # random 64 hex chars
+npx wrangler secret put DASH_PASS                     # dashboard password
+npx wrangler deploy
 ```
 
-Free plan notes: the service sleeps after 15 minutes without traffic; the Worker cron below keeps it warm.
+`DASH_USER` lives in `worker/wrangler.toml` (default `farm`). Keep secrets out
+of git; this repo ignores `.deploy/` and `.wrangler/`.
 
-## Cloudflare Worker
+Re-deploy after a code change:
 
-`worker/` contains a 10-minute cron trigger.
-
-```bash
+```powershell
 cd worker
 npx wrangler deploy
-npx wrangler secret put KEEPALIVE_KEY   # optional manual /ping protection
 ```
 
-Set `TARGET_URL` in `worker/wrangler.toml` to the Render URL.
+## Bridge (the PC with the game)
 
-## Local bridge
+`bridge/config.json` (git-ignored):
 
-1. Copy `bridge/config.example.json` to `bridge/config.json` and fill in:
-   - `url`: the Render URL (no trailing slash needed).
-   - `token`: the same `INGEST_TOKEN`.
-   - `log`: path to the cluster's `logs/latest.log`.
-2. Run once to test:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\farm-bridge.ps1 -Once
+```json
+{
+  "url": "https://<worker-name>.<account>.workers.dev",
+  "token": "<INGEST_TOKEN>",
+  "log": "auto",
+  "pollSeconds": 5
+}
 ```
 
-3. Install it to start hidden at sign-in:
+* `"log": "auto"` picks the OneClient cluster whose log shows the newest
+  `[MewMew Build]` / `[MewMew Printer]` activity, and hops to another cluster if
+  that one starts building instead. Use an explicit path to pin one log.
+* The bridge keeps a small state file in `%LOCALAPPDATA%\MewMewFarm`
+  (`state.json`, `bridge.log`) so restarts continue from the log offset.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\install-bridge.ps1 -Start
-```
+Run once (test): `powershell -File bridge\farm-bridge.ps1 -Once`
+Install autostart: `powershell -File bridge\install-bridge.ps1 -Start`
+Remove autostart: `powershell -File bridge\install-bridge.ps1 -Remove`
 
-Remove it with `install-bridge.ps1 -Remove`.
+Autostart uses a hidden scheduled task when allowed, otherwise an `HKCU\...\Run`
+entry that launches `start-bridge.vbs` -> `supervise-bridge.cmd` (restart loop).
+The bridge holds a local mutex, so two copies are harmless.
 
-The bridge only opens `latest.log` with `FileShare.ReadWrite`, keeps a byte offset in `%LOCALAPPDATA%\MewMewFarm\state.json`, and posts counters. It does not inject into Minecraft.
+## What the numbers mean
+
+* **Blocks placed** – counted by the bridge since it started tailing the log.
+* **Blocks / min** – placed blocks over the last 5 minutes.
+* **Jobs left** – the last `cham: SELECT ... · N viec` scan from the mod.
+* **Skipped** – unreachable spots reported by the mod.
+* **Status** – `building` when the log shows activity, `idle` after 3 minutes
+  without build lines or when Auto Build is off, `offline` when no game process
+  is detected.
 
 ## Local development
 
 ```powershell
-$env:INGEST_TOKEN = "test-token"
-$env:DASH_PASS = ""
-node server.js
+npm start                 # server.js on http://localhost:3000 (same API)
+npm run bridge            # bridge against the local server
 ```
 
-Then:
+`server.js` keeps state in memory and is only for local testing; production is
+the Worker + D1.
 
-```powershell
-curl http://localhost:3000/healthz
-curl -X POST http://localhost:3000/api/progress `
-  -H "Authorization: Bearer test-token" `
-  -H "Content-Type: application/json" `
-  -d '{"status":"building","gameRunning":true,"layer":2,"layersTotal":29,"placed":123,"lastEvent":"Placing observer"}'
-curl http://localhost:3000/api/progress
-```
+## Limits / uptime notes
+
+Cloudflare free plan: 100k Worker requests/day, D1 free tier 5M reads and
+100k writes/day. The dashboard polls every 5 s (~17k page requests/day if left
+open) and the bridge posts on change plus every 45 s, so usage stays far below
+the limits. Workers have no idle sleep, so the service is up 24/7; if the PC
+running the game is off, the dashboard stays reachable and reports the data as
+stale (`ageSec` grows, dot turns off after 90 s).

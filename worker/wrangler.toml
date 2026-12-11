@@ -1,10 +1,19 @@
-name = "mewmew-farm-keepalive"
+name = "mewmew-farm-progress"
 main = "src/index.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2025-09-01"
 workers_dev = true
+preview_urls = false
 
-[triggers]
-crons = ["*/10 * * * *"]
+# Bundle the dashboard page into the worker as text.
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
 
 [vars]
-TARGET_URL = "https://mewmew-farm-progress.onrender.com"
+DASH_USER = "farm"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mewmew-farm"
+database_id = "ef7738f0-8477-481f-9809-30c634a6df24"
