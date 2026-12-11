@@ -1,0 +1,10 @@
+name = "mewmew-farm-keepalive"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+TARGET_URL = "https://mewmew-farm-progress.onrender.com"

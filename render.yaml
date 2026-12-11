@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: mewmew-farm-progress
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: INGEST_TOKEN
+        sync: false
+      - key: DASH_USER
+        value: farm
+      - key: DASH_PASS
+        sync: false

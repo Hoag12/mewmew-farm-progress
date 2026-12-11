@@ -1,0 +1,6 @@
+{
+  "url": "https://YOUR-SERVICE.onrender.com",
+  "token": "PASTE_THE_INGEST_TOKEN_HERE",
+  "log": "C:\\Users\\YOUR_USER\\AppData\\Roaming\\Polyfrost\\OneClient\\clusters\\1.21.11 Fabric\\logs\\latest.log",
+  "pollSeconds": 5
+}

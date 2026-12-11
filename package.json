@@ -1,0 +1,13 @@
+{
+  "name": "mewmew-farm-progress",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Read-only live progress dashboard for the MewMew observer farm",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
